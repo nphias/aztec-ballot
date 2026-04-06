@@ -9,7 +9,6 @@ import { SponsoredFPCContractArtifact } from '@aztec/noir-contracts.js/Sponsored
 import { SPONSORED_FPC_SALT } from '@aztec/constants';
 import { Fr } from '@aztec/foundation/curves/bn254';
 
-import { readFileSync, existsSync } from 'fs';
 import * as readline from 'readline';
 import * as path from 'path';
 
@@ -17,11 +16,9 @@ import { CLIWallet } from './wallet-utils.ts';
 import {
   deployContracts,
   writeEnvFile,
-  computeArtifactsHash,
   VOTE_START_DELAY_SECONDS,
   VOTE_DURATION_SECONDS,
   ENV_FILE_PATH,
-  type DeploymentInfo,
 } from './deploy.ts';
 
 // Generated wrappers from app/artifacts
@@ -51,14 +48,16 @@ const log = (msg: string, color: string = colors.reset) =>
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
-const question = (prompt: string): Promise<string> =>
-  new Promise(resolve => rl.question(`${colors.cyan}${prompt}${colors.reset}`, resolve));
+const question = (prompt: string, nonInteractiveDefault: string = ''): Promise<string> =>
+  NON_INTERACTIVE
+    ? (log(`[auto] ${prompt}${nonInteractiveDefault}`, colors.yellow), Promise.resolve(nonInteractiveDefault))
+    : new Promise(resolve => rl.question(`${colors.cyan}${prompt}${colors.reset}`, resolve));
 
 const short = (addr?: AztecAddress) => (addr ? `${addr.toString().slice(0, 10)}...` : '—');
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-const FORCE_FRESH = process.argv.includes('--fresh');
+const NON_INTERACTIVE = process.env.NON_INTERACTIVE === 'true';
 
 // ============================================================================
 // Repo root
@@ -79,50 +78,6 @@ let votingAddr: AztecAddress;
 
 let operatorAddr: AztecAddress;
 let agentAddr: AztecAddress;
-
-// ============================================================================
-// Env loading
-// ============================================================================
-
-function loadEnvFromRepoRoot(): Record<string, string> {
-  const envPath = path.join(repoRoot, '.env');
-  if (!existsSync(envPath)) return {};
-  const envContent = readFileSync(envPath, 'utf-8');
-
-  return Object.fromEntries(
-    envContent
-      .split('\n')
-      .filter(line => line.trim() && !line.trim().startsWith('#'))
-      .map(line => {
-        const [k, ...rest] = line.split('=');
-        return [k.trim(), rest.join('=').trim()];
-      }),
-  );
-}
-
-// ============================================================================
-// Detect whether a fresh deploy is needed
-// ============================================================================
-
-function needsFreshDeploy(envVars: Record<string, string>): { needed: boolean; reason: string } {
-  if (FORCE_FRESH) {
-    return { needed: true, reason: '--fresh flag provided' };
-  }
-
-  // No .env or missing addresses → need deploy
-  if (!envVars.REGISTRY_CONTRACT_ADDRESS || !envVars.OPERATIONS_CONTRACT_ADDRESS || !envVars.VOTING_CONTRACT_ADDRESS) {
-    return { needed: true, reason: 'no deployed contract addresses found in .env' };
-  }
-
-  // Artifacts changed since last deploy → need redeploy
-  const deployedHash = envVars.ARTIFACTS_HASH || '';
-  const currentHash = computeArtifactsHash();
-  if (deployedHash !== currentHash) {
-    return { needed: true, reason: `contracts recompiled (artifact hash: ${deployedHash.slice(0, 8) || 'none'} → ${currentHash.slice(0, 8)})` };
-  }
-
-  return { needed: false, reason: '' };
-}
 
 // ============================================================================
 // PXE registrations
@@ -159,8 +114,7 @@ async function registerContractsInPXE() {
 // ============================================================================
 
 function getAccountWallet() {
-  const accountObj = wallet.getConnectedAccountObject();
-  return accountObj?.wallet || wallet.getWallet();
+  return wallet.getWallet();
 }
 
 function getConnectedAddress(): AztecAddress {
@@ -192,8 +146,7 @@ async function initialize() {
   log('  AZTEC OPERATOR ↔ AGENT CLI DEMO', colors.bright);
   log('========================================\n', colors.bright);
 
-  const envVars = loadEnvFromRepoRoot();
-  const nodeUrl = envVars.AZTEC_NODE_URL || process.env.AZTEC_NODE_URL || 'http://localhost:8080';
+  const nodeUrl = process.env.AZTEC_NODE_URL || 'http://localhost:8080';
 
   node = createAztecNodeClient(nodeUrl);
   wallet = await CLIWallet.initialize(nodeUrl);
@@ -210,21 +163,8 @@ async function initialize() {
   // Start as operator
   await switchToOperator();
 
-  // Decide: fresh deploy or reuse existing contracts
-  const { needed, reason } = needsFreshDeploy(envVars);
-
-  if (needed) {
-    log(`⟳ Fresh deploy needed: ${reason}`, colors.yellow);
-    await deployFreshContracts(nodeUrl);
-  } else {
-    registryAddr = AztecAddress.fromString(envVars.REGISTRY_CONTRACT_ADDRESS);
-    operationsAddr = AztecAddress.fromString(envVars.OPERATIONS_CONTRACT_ADDRESS);
-    votingAddr = AztecAddress.fromString(envVars.VOTING_CONTRACT_ADDRESS);
-
-    log(`Registry   : ${registryAddr.toString()}`, colors.green);
-    log(`Operations : ${operationsAddr.toString()}`, colors.green);
-    log(`Voting     : ${votingAddr.toString()}\n`, colors.green);
-  }
+  // Always deploy fresh contracts (ephemeral PXE — state does not persist)
+  await deployFreshContracts(nodeUrl);
 
   await registerContractsInPXE();
 }
@@ -280,9 +220,9 @@ async function getVotingWindowStatus(caller: AztecAddress): Promise<{
   endedEarly: boolean;
 }> {
   const voting = PrivateVotingContract.at(votingAddr, getAccountWallet());
-  const start = Number(await voting.methods.get_start_timestamp().simulate({ from: caller }));
-  const deadline = Number(await voting.methods.get_deadline_timestamp().simulate({ from: caller }));
-  const finished = await voting.methods.is_vote_finished().simulate({ from: caller });
+  const start = Number((await voting.methods.get_start_timestamp().simulate({ from: caller })).result);
+  const deadline = Number((await voting.methods.get_deadline_timestamp().simulate({ from: caller })).result);
+  const finished = (await voting.methods.is_vote_finished().simulate({ from: caller })).result;
 
   // If finished but we're still before the deadline, admin ended it early
   const currentTime = await getCurrentTimestamp();
@@ -305,10 +245,6 @@ function formatWindowStatus(currentTime: number, start: number, deadline: number
     const secsAgo = currentTime - deadline;
     return `CLOSED — ended at ${fmt(deadline)} (${secsAgo}s ago)`;
   }
-}
-
-function getUTCCurrentTimestamp(): number {
-  return Math.floor(Date.now() / 1000);
 }
 
 async function getCurrentTimestamp(): Promise<number> {
@@ -368,10 +304,9 @@ async function operatorRegisterAgent(): Promise<void> {
     const registry = AgentRegistryContract.at(registryAddr, getAccountWallet());
     log('Submitting tx...', colors.yellow);
 
-    const receipt = await registry.methods
+    const { receipt } = await registry.methods
       .register_agent(agentAddr)
-      .send({ from: operator, ...(await sponsoredFee()) })
-      .wait();
+      .send({ from: operator, ...(await sponsoredFee()), wait: { timeout: 120 } });
 
     log(`✓ Agent registered`, colors.green);
     log(`  txHash: ${receipt.txHash}\n`, colors.cyan);
@@ -391,10 +326,9 @@ async function operatorUnregisterAgent(): Promise<void> {
     const registry = AgentRegistryContract.at(registryAddr, getAccountWallet());
     log('Submitting tx...', colors.yellow);
 
-    const receipt = await registry.methods
+    const { receipt } = await registry.methods
       .unregister_agent(agentAddr)
-      .send({ from: operator, ...(await sponsoredFee()) })
-      .wait();
+      .send({ from: operator, ...(await sponsoredFee()), wait: { timeout: 120 } });
 
     log(`✓ Agent unregistered`, colors.green);
     log(`  txHash: ${receipt.txHash}\n`, colors.cyan);
@@ -438,7 +372,7 @@ async function operatorIssueVoteInstruction(): Promise<void> {
   log(`Target agent: ${short(agentAddr)}`, colors.cyan);
   log('Candidates: 1, 2, 3, 4, 5\n', colors.cyan);
 
-  const candidateStr = await question('Select candidate (1-5): ');
+  const candidateStr = await question('Select candidate (1-5): ', '1');
   const candidate = parseInt(candidateStr.trim());
 
   if (isNaN(candidate) || candidate < 1 || candidate > 5) {
@@ -450,10 +384,9 @@ async function operatorIssueVoteInstruction(): Promise<void> {
     const ops = OperationsContract.at(operationsAddr, getAccountWallet());
     log('Submitting vote instruction tx...', colors.yellow);
 
-    const receipt = await ops.methods
+    const { receipt } = await ops.methods
       .issue_vote_instruction(agentAddr, candidate)
-      .send({ from: operator, ...(await sponsoredFee()) })
-      .wait();
+      .send({ from: operator, ...(await sponsoredFee()), wait: { timeout: 120 } });
 
     log(`✓ Vote instruction issued to agent!`, colors.green);
     log(`  Candidate: ${candidate}`, colors.cyan);
@@ -500,7 +433,7 @@ async function agentExecuteVote(): Promise<void> {
     }
 
     if (current < start) {
-      const proceed = (await question('Window not open yet. Wait for it? (y/n): ')).trim().toLowerCase();
+      const proceed = (await question('Window not open yet. Wait for it? (y/n): ', 'y')).trim().toLowerCase();
       if (proceed !== 'y') {
         log('Cancelled.', colors.yellow);
         return;
@@ -520,10 +453,9 @@ async function agentExecuteVote(): Promise<void> {
     const voting = PrivateVotingContract.at(votingAddr, getAccountWallet());
     log('Submitting vote tx...', colors.yellow);
 
-    const receipt = await voting.methods
+    const { receipt } = await voting.methods
       .cast_vote()
-      .send({ from: agent, ...(await sponsoredFee()) })
-      .wait();
+      .send({ from: agent, ...(await sponsoredFee()), wait: { timeout: 120 } });
 
     log(`✓ Vote executed on-chain!`, colors.green);
     log(`  txHash: ${receipt.txHash}`, colors.cyan);
@@ -544,7 +476,7 @@ async function agentExecuteVote(): Promise<void> {
       // Sandbox often swallows assertion messages — check vote state to give a better error
       try {
         const voting = PrivateVotingContract.at(votingAddr, getAccountWallet());
-        const finished = await voting.methods.is_vote_finished().simulate({ from: agent });
+        const finished = (await voting.methods.is_vote_finished().simulate({ from: agent })).result;
         if (finished) {
           log('✗ Vote has already ended (ended early by admin or deadline passed).', colors.red);
         } else {
@@ -569,23 +501,22 @@ async function adminEndVoteEarly(): Promise<void> {
     const voting = PrivateVotingContract.at(votingAddr, getAccountWallet());
 
     // Check if already ended
-    const finished = await voting.methods.is_vote_finished().simulate({ from: admin });
+    const finished = (await voting.methods.is_vote_finished().simulate({ from: admin })).result;
     if (finished) {
       log('Vote has already ended.', colors.yellow);
       return;
     }
 
-    const confirm = (await question('End voting now? Results will become visible. (y/n): ')).trim().toLowerCase();
+    const confirm = (await question('End voting now? Results will become visible. (y/n): ', 'y')).trim().toLowerCase();
     if (confirm !== 'y') {
       log('Cancelled.', colors.yellow);
       return;
     }
 
     log('Submitting end_vote tx...', colors.yellow);
-    const receipt = await voting.methods
+    const { receipt } = await voting.methods
       .end_vote()
-      .send({ from: admin, ...(await sponsoredFee()) })
-      .wait();
+      .send({ from: admin, ...(await sponsoredFee()), wait: { timeout: 120 } });
 
     log(`✓ Vote ended by admin!`, colors.green);
     log(`  txHash: ${receipt.txHash}`, colors.cyan);
@@ -607,7 +538,7 @@ async function viewAgentStatus(): Promise<void> {
   // 1. Check has_voted (public)
   try {
     const ops = OperationsContract.at(operationsAddr, getAccountWallet());
-    const hasVoted = await ops.methods.get_has_voted(agentAddr).simulate({ from: getConnectedAddress() });
+    const hasVoted = (await ops.methods.get_has_voted(agentAddr).simulate({ from: getConnectedAddress() })).result;
     log(`  Has Voted    : ${hasVoted ? '✅ Yes' : '❌ No'}`, hasVoted ? colors.green : colors.yellow);
   } catch {
     log(`  Has Voted    : ❓ Unknown`, colors.yellow);
@@ -664,7 +595,7 @@ async function viewVoteResults(): Promise<void> {
     const voting = PrivateVotingContract.at(votingAddr, getAccountWallet());
 
     // Check if voting is finished (contract-level check)
-    const finished = await voting.methods.is_vote_finished().simulate({ from: caller });
+    const finished = (await voting.methods.is_vote_finished().simulate({ from: caller })).result;
     if (!finished) {
       const { start, deadline, endedEarly } = await getVotingWindowStatus(caller);
       const current = await getCurrentTimestamp();
@@ -680,7 +611,7 @@ async function viewVoteResults(): Promise<void> {
     let totalVotes = 0;
 
     for (let i = 1; i <= 5; i++) {
-      const count = await voting.methods.get_vote(i).simulate({ from: caller });
+      const count = (await voting.methods.get_vote(i).simulate({ from: caller })).result;
       results[i] = Number(count);
       totalVotes += results[i];
     }
@@ -723,6 +654,27 @@ async function viewVotingWindow(): Promise<void> {
   } catch (e) {
     log(`✗ Failed: ${e instanceof Error ? e.message : String(e)}`, colors.red);
   }
+}
+
+// ============================================================================
+// Non-interactive E2E sequence
+// ============================================================================
+
+async function runE2ESequence(): Promise<void> {
+  log('\n========== NON-INTERACTIVE E2E SEQUENCE ==========', colors.bright);
+  log('Running full happy-path: register → status → issue → vote → end → results → window → unregister', colors.yellow);
+  log('(All prompts auto-answered. Set NON_INTERACTIVE=true to enable this mode.)\n', colors.yellow);
+
+  await operatorRegisterAgent();        // 1. Register agent
+  await viewAgentStatus();              // 6. View agent status
+  await operatorIssueVoteInstruction(); // 3. Issue vote instruction (auto: candidate 1)
+  await agentExecuteVote();             // 4. Execute vote (auto-wait if window not open)
+  await adminEndVoteEarly();            // 5. End vote early (auto-confirm)
+  await viewVoteResults();              // 7. View vote results
+  await viewVotingWindow();             // 8. View voting window
+  await operatorUnregisterAgent();      // 2. Unregister agent
+
+  log('\n✓ E2E sequence complete.\n', colors.green);
 }
 
 // ============================================================================
@@ -777,9 +729,13 @@ async function main() {
   try {
     await initialize();
 
-    let running = true;
-    while (running) {
-      running = await mainMenu();
+    if (NON_INTERACTIVE) {
+      await runE2ESequence();
+    } else {
+      let running = true;
+      while (running) {
+        running = await mainMenu();
+      }
     }
 
     log('\nGoodbye!\n', colors.green);
